@@ -1,170 +1,81 @@
-import User from "../models/user.model.js";
 import jwt from "jsonwebtoken";
+import User from "../models/user.model.js";
 import redis from "../lib/redis.js";
 
-// 1. Corrected async token generation and secrets
-const generateToken = async (userId) => {
-  const accessToken = jwt.sign({ userId }, process.env.ACCESS_TOKEN_SECRET, {
-    expiresIn: "15m",
-  });
+const safeUser = (user) => ({ _id: user._id, name: user.name, email: user.email, role: user.role });
+const tokenOptions = { httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production", path: "/" };
 
-  const refreshToken = jwt.sign({ userId }, process.env.REFRESH_TOKEN_SECRET, {
-    expiresIn: "7d",
-  });
-
-  return { accessToken, refreshToken };
-};
-
-// 2. Standardized Redis key format
-const storeRefreshToken = async (userId, refreshToken) => {
-  await redis.set(`refresh_token:${userId}`, refreshToken, {
-    ex: 7 * 24 * 60 * 60,
-  });
-};
-
-const setCookies = (res, accessToken, refreshToken) => {
-  res.cookie("accessToken", accessToken, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "strict",
-    maxAge: 15 * 60 * 1000, // 15 minutes
-  });
-
-  res.cookie("refreshToken", refreshToken, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "strict",
-    maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
-  });
-};
-
-// ======= SIGNUP USER =====================
-const signup = async (req, res) => {
-  const { name, email, password } = req.body;
-
-  try {
-    if (!name || !email || !password) {
-      return res
-        .status(400)
-        .json({ message: "All fields are required", success: false });
-    }
-
-    const userExists = await User.findOne({ email });
-    if (userExists) {
-      return res
-        .status(400)
-        .json({ message: "User already exists", success: false });
-    }
-
-    const user = await User.create({ name, email, password });
-
-    const { accessToken, refreshToken } = await generateToken(user._id);
-    await storeRefreshToken(user._id, refreshToken);
-
-    setCookies(res, accessToken, refreshToken);
-
-    res.status(201).json({
-      success: true,
-      user: {
-        _id: user._id,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-      },
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
-  }
-};
-
-// ===== LOGIN USER ======================
-const login = async (req, res) => {
-  try {
-    const { email, password } = req.body;
-
-    const user = await User.findOne({ email });
-    if (user && (await user.comparePassword(password))) {
-      const { accessToken, refreshToken } = await generateToken(user._id);
-
-      await storeRefreshToken(user._id, refreshToken);
-      setCookies(res, accessToken, refreshToken);
-
-      res.status(200).json({
-        success: true,
-        _id: user._id,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-      });
-    }else {
-      res.status(401).json({message:"Invalid email or password"})
-    }
-  } catch (error) {
-    res.status(500).json({
-      success: false,
-      message:"Server error", error: error.message
-    })
-  }
-};
-
-// ===== LOGOUT USER ======================
-const logout = async (req, res) => {
-  try {
-    const refreshToken = req.cookies.refreshToken;
-    if (refreshToken) {
-      const decoded = jwt.verify(
-        refreshToken,
-        process.env.REFRESH_TOKEN_SECRET,
-      );
-      await redis.del(`refresh_token:${decoded.userId}`);
-    }
-
-    res.clearCookie("refreshToken");
-    res.clearCookie("accessToken");
-
-    res.status(200).json({
-      message: "Logout successfully!",
-    });
-  } catch (error) {
-    res.status(500).json({ message: "server error", error: error.message });
-  }
-};
-
-
-
-
-
-// ======= REFRESH ACCESS TOKEN ===============
-const refreshToken = async (req, res) => {
-  try{
-    const refreshToken = req.cookies.refreshToken;
-    if(!refreshToken){
-      return res.status(401).json({ message: "No refresh token provided" });
-    }
-
-    const decoded = jwt.verify(refreshToken, process.env.REFRESH_TOKEN_SECRET);
-    const storedToken = await redis.get(`refresh_token:${decoded.userId}`);
-
-    if(storedToken !== refreshToken){
-      return res.status(403).json({ message: "Invalid refresh token" });
-    }
-
-    const accessToken = jwt.sign({ userId: decoded.userId }, process.env.ACCESS_TOKEN_SECRET, {
-      expiresIn: "15m",
-    });
-
-    res.cookie("accessToken", accessToken, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: "strict",
-      maxAge: 15 * 60 * 1000, // 15 minutes
-    });
-    res.status(200).json({ message: "Access token refreshed" });
-
-  }catch(error){
-    res.status(500).json({ message: "server error", error: error.message });
-  }
+function createTokens(userId) {
+  if (!process.env.ACCESS_TOKEN_SECRET || !process.env.REFRESH_TOKEN_SECRET) throw new Error("Token secrets are not configured");
+  return {
+    accessToken: jwt.sign({ userId }, process.env.ACCESS_TOKEN_SECRET, { expiresIn: "15m" }),
+    refreshToken: jwt.sign({ userId }, process.env.REFRESH_TOKEN_SECRET, { expiresIn: "7d" }),
+  };
+}
+async function saveRefreshToken(userId, token) {
+  await redis.set(`refresh_token:${userId}`, token, { ex: 7 * 24 * 60 * 60 });
+}
+function sendTokens(res, tokens) {
+  res.cookie("accessToken", tokens.accessToken, { ...tokenOptions, maxAge: 15 * 60 * 1000 });
+  res.cookie("refreshToken", tokens.refreshToken, { ...tokenOptions, maxAge: 7 * 24 * 60 * 60 * 1000 });
 }
 
+export async function signup(req, res, next) {
+  try {
+    const { name, email, password } = req.body;
+    if (![name, email, password].every((value) => typeof value === "string" && value.trim())) return res.status(400).json({ success: false, message: "Name, email, and password are required" });
+    if (password.length < 6) return res.status(400).json({ success: false, message: "Password must be at least 6 characters" });
+    const normalizedEmail = email.trim().toLowerCase();
+    if (await User.exists({ email: normalizedEmail })) return res.status(409).json({ success: false, message: "An account with this email already exists" });
+    const user = await User.create({ name: name.trim(), email: normalizedEmail, password });
+    const tokens = createTokens(user._id.toString());
+    await saveRefreshToken(user._id.toString(), tokens.refreshToken);
+    sendTokens(res, tokens);
+    return res.status(201).json({ success: true, user: safeUser(user) });
+  } catch (error) { return next(error); }
+}
 
-export { signup, login, logout, refreshToken };
+export async function login(req, res, next) {
+  try {
+    const email = typeof req.body.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const { password } = req.body;
+    if (!email || typeof password !== "string") return res.status(400).json({ success: false, message: "Email and password are required" });
+    const user = await User.findOne({ email });
+    if (!user || !(await user.comparePassword(password))) return res.status(401).json({ success: false, message: "Invalid email or password" });
+    const tokens = createTokens(user._id.toString());
+    await saveRefreshToken(user._id.toString(), tokens.refreshToken);
+    sendTokens(res, tokens);
+    return res.json({ success: true, user: safeUser(user) });
+  } catch (error) { return next(error); }
+}
+
+export async function logout(req, res, next) {
+  try {
+    const token = req.cookies.refreshToken;
+    if (token) {
+      try { const decoded = jwt.verify(token, process.env.REFRESH_TOKEN_SECRET); await redis.del(`refresh_token:${decoded.userId}`); } catch { /* Expired or invalid tokens are already logged out. */ }
+    }
+    res.clearCookie("accessToken", tokenOptions);
+    res.clearCookie("refreshToken", tokenOptions);
+    return res.json({ success: true, message: "Logged out" });
+  } catch (error) { return next(error); }
+}
+
+export async function refreshToken(req, res, next) {
+  try {
+    const token = req.cookies.refreshToken;
+    if (!token) return res.status(401).json({ success: false, message: "Refresh token required" });
+    let decoded;
+    try { decoded = jwt.verify(token, process.env.REFRESH_TOKEN_SECRET); } catch { return res.status(401).json({ success: false, message: "Refresh token is invalid or expired" }); }
+    const stored = await redis.get(`refresh_token:${decoded.userId}`);
+    if (stored !== token) return res.status(401).json({ success: false, message: "Refresh token has been revoked" });
+    const user = await User.findById(decoded.userId);
+    if (!user) return res.status(401).json({ success: false, message: "Account not found" });
+    const tokens = createTokens(user._id.toString());
+    await saveRefreshToken(user._id.toString(), tokens.refreshToken);
+    sendTokens(res, tokens);
+    return res.json({ success: true, user: safeUser(user) });
+  } catch (error) { return next(error); }
+}
+
+export async function getMe(req, res) { return res.json({ success: true, user: safeUser(req.user) }); }
