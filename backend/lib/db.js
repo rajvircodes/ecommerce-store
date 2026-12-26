@@ -6,7 +6,7 @@ async function connectDB() {
         console.log(`Database connected: ${conn.connection.host}`);
         
     } catch (error) {
-        console.log("ERROR:-",error.message);
+        console.error("Database connection failed:", error.message);
         process.exit(1)
     }
 }
